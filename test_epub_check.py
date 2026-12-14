@@ -73,3 +73,48 @@ class TestCLI(unittest.TestCase):
         self.fixture({'OPS/ch.xhtml': CH.replace('</h1>','</h1><p><a href="https://example.org/">参考</a></p>'),
                       'OPS/nav.xhtml':NAV.replace('ch.xhtml','%63h.xhtml')})
         self.assertEqual(self.invoke(),(0,set()))
+
+    def diff(self, replacement):
+        self.fixture()
+        old = Path(self.temp.name)/'baseline.epub'
+        self.epub.rename(old)
+        self.fixture(replacement)
+        r = subprocess.run([sys.executable,str(CLI),str(self.epub),'--baseline',str(old),'--json'],
+                           capture_output=True,text=True,encoding='utf-8',check=False)
+        self.assertEqual(r.stderr,'')
+        return r.returncode, json.loads(r.stdout)
+
+    def test_compare_added_break_and_toc_delta(self):
+        code, report = self.diff({'OPS/nav.xhtml':NAV.replace('#ch','#gone')})
+        self.assertEqual(code,1)
+        comp=report['comparison']
+        self.assertEqual([f['code'] for f in comp['added_findings']],['LINK_MISSING_ANCHOR'])
+        self.assertEqual(comp['toc'],[{'file':'OPS/nav.xhtml','added':['OPS/ch.xhtml#gone'],
+                                      'removed':['OPS/ch.xhtml#ch'],'reordered':False}])
+
+    def test_compare_spine_reorder_and_lost_backlink(self):
+        reversed_opf=OPF.replace('<itemref idref="c"/><itemref idref="notes"/>',
+                                 '<itemref idref="notes"/><itemref idref="c"/>')
+        code, report = self.diff({'OPS/book.opf':reversed_opf,
+                                  'OPS/notes.xhtml':NOTES.replace('<a href="ch.xhtml#r1">返回</a>','')})
+        self.assertEqual(code,0)
+        d=report['comparison']
+        self.assertTrue(d['spines'][0]['reordered'])
+        self.assertEqual(d['spines'][0]['added'],[])
+        self.assertEqual(d['added_findings'][0]['code'],'NOTE_BACKLINK')
+        self.assertTrue(d['removed_note_links'][0]['has_backlink'])
+        self.assertFalse(d['added_note_links'][0]['has_backlink'])
+
+    def test_identical_books_no_deltas(self):
+        code, report=self.diff({})
+        self.assertEqual(code,0)
+        self.assertTrue(all(not changes for changes in report['comparison'].values()))
+
+    def test_unreadable_baseline_is_not_clean_comparison(self):
+        self.fixture()
+        r=subprocess.run([sys.executable,str(CLI),str(self.epub),'--baseline','missing-epub','--json'],
+                         capture_output=True,text=True,encoding='utf-8',check=False)
+        self.assertEqual(r.returncode,2)
+        data=json.loads(r.stdout)
+        self.assertIsNone(data['comparison'])
+        self.assertIn('unavailable',data['comparison_note'])
